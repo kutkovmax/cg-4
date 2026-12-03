@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <array>
 
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
@@ -232,6 +233,7 @@ struct Vertex {
     float pos[3];    // X, Y, Z
     float normal[3]; // Nx, Ny, Nz (процедурная нормаль)
     float color[3];  // R, G, B
+    float uv[2]{};   // Координаты текстуры
 };
 
 struct MeshData {
@@ -282,6 +284,8 @@ static MeshData buildTorus(float R, float r, int segments, int sides) {
             v.color[0]  = cr;
             v.color[1]  = cg;
             v.color[2]  = cb;
+            v.uv[0] = (float)i / segments;
+            v.uv[1] = (float)j / sides;
             md.vertices.push_back(v);
         }
     }
@@ -324,6 +328,8 @@ static MeshData buildFloor(float size, int divisions, float zPos) {
             v.color[0] = val;
             v.color[1] = val;
             v.color[2] = val;
+            v.uv[0] = (float)j / divisions * 8.f;
+            v.uv[1] = (float)i / divisions * 8.f;
             md.vertices.push_back(v);
         }
     }
@@ -362,6 +368,8 @@ static MeshData buildSphere(float radius, int rings, int sectors) {
             v.color[0] = 1.f;
             v.color[1] = 1.f;
             v.color[2] = 1.f;
+            v.uv[0] = (float)s / sectors;
+            v.uv[1] = (float)r / rings;
             md.vertices.push_back(v);
         }
     }
@@ -499,7 +507,6 @@ static std::vector<SpotLightItem>  g_spot_lights;
 static float g_torus_albedo[3]   = { 0.95f, 0.65f, 0.25f };
 static float g_torus_specular[3] = { 1.0f, 1.0f, 1.0f };
 static float g_torus_shininess   = 48.0f;
-static bool  g_torus_rainbow     = true;
 
 static bool  g_floor_enabled     = true;
 static float g_floor_albedo[3]   = { 0.35f, 0.38f, 0.42f };
@@ -557,14 +564,23 @@ static void*         g_spot_ssbo_mapped = nullptr;
 static const uint32_t MAX_SPOT_LIGHTS = 64;
 
 // Пул слотов для UBO моделей (Set 1)
-struct ModelSlot {
-    VkBuffer ubo = VK_NULL_HANDLE;
-    VmaAllocation alloc = VK_NULL_HANDLE;
-    void* mapped = nullptr;
-    VkDescriptorSet desc_set = VK_NULL_HANDLE;
-};
 static const uint32_t MAX_MODEL_SLOTS = 32;
-static std::vector<ModelSlot> g_model_slots;
+static VkBuffer g_model_ubo_buffer = VK_NULL_HANDLE;
+static VmaAllocation g_model_ubo_alloc = VK_NULL_HANDLE;
+static void* g_model_ubo_mapped = nullptr;
+static VkDeviceSize g_model_ubo_stride = 0;
+static VkDescriptorSet g_model_desc_set = VK_NULL_HANDLE;
+
+struct GpuTexture { VkImage image = VK_NULL_HANDLE; VmaAllocation allocation = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+static constexpr size_t ALBEDO_TEXTURE_COUNT = 6;
+static constexpr size_t TOTAL_TEXTURE_COUNT = ALBEDO_TEXTURE_COUNT + 2; // + specular + emissive
+static std::array<GpuTexture, TOTAL_TEXTURE_COUNT> g_textures{};
+static VkSampler g_texture_sampler = VK_NULL_HANDLE;
+static VkDescriptorSetLayout g_material_desc_layout = VK_NULL_HANDLE;
+static VkDescriptorSet g_material_desc_sets[ALBEDO_TEXTURE_COUNT]{};
+static int g_torus_texture = 0, g_floor_texture = 2;
+static bool g_texture_effect = true;
+static float g_texture_effect_speed = 1.0f;
 
 // Макеты дескрипторов и пайплайны
 static VkDescriptorSetLayout g_scene_desc_layout = VK_NULL_HANDLE;
@@ -575,6 +591,60 @@ static VkDescriptorSet       g_scene_desc_set    = VK_NULL_HANDLE;
 static VkPipelineLayout      g_pipe_layout       = VK_NULL_HANDLE;
 static VkPipeline            g_mesh_pipeline     = VK_NULL_HANDLE;
 static VkPipeline            g_line_pipeline     = VK_NULL_HANDLE;
+
+struct BmpPixels { uint32_t width=0, height=0; std::vector<uint8_t> rgba; };
+static bool loadBmp(const char* path, BmpPixels& out) {
+    std::ifstream f(path, std::ios::binary);
+    uint16_t type=0; uint32_t fileSize=0, offset=0, headerSize=0; int32_t width=0,height=0;
+    uint16_t planes=0,bpp=0; uint32_t compression=0;
+    f.read((char*)&type,2); f.read((char*)&fileSize,4); f.seekg(10); f.read((char*)&offset,4);
+    f.read((char*)&headerSize,4); f.read((char*)&width,4); f.read((char*)&height,4);
+    f.read((char*)&planes,2); f.read((char*)&bpp,2); f.read((char*)&compression,4);
+    const bool is24BitRgb = bpp == 24 && compression == 0;
+    const bool is32BitBitfields = bpp == 32 && (compression == 0 || compression == 3);
+    if (!f || type!=0x4D42 || headerSize<40 || width<=0 || height==0 || planes!=1 || (!is24BitRgb && !is32BitBitfields)) return false;
+    out.width=(uint32_t)width; out.height=(uint32_t)std::abs(height); out.rgba.resize((size_t)out.width*out.height*4);
+    const uint32_t bytesPerPixel = bpp / 8;
+    const uint32_t stride=((out.width*bytesPerPixel+3)/4)*4; std::vector<uint8_t> row(stride);
+
+    // begemot.bmp uses a 32-bit BI_BITFIELDS header. Read its channel masks
+    // so that both ordinary BGRA BMPs and bitfield BMPs are decoded correctly.
+    uint32_t redMask=0x00FF0000u, greenMask=0x0000FF00u, blueMask=0x000000FFu, alphaMask=0xFF000000u;
+    if (bpp == 32 && compression == 3) {
+        f.seekg(54);
+        f.read((char*)&redMask,4); f.read((char*)&greenMask,4);
+        f.read((char*)&blueMask,4); f.read((char*)&alphaMask,4);
+        if (!f) return false;
+    }
+
+    auto readMaskedChannel = [](uint32_t pixel, uint32_t mask, uint8_t fallback) -> uint8_t {
+        if (mask == 0) return fallback;
+        uint32_t shift = 0;
+        while (((mask >> shift) & 1u) == 0u) ++shift;
+        const uint32_t maxValue = mask >> shift;
+        const uint32_t value = (pixel & mask) >> shift;
+        return (uint8_t)((value * 255u) / maxValue);
+    };
+
+    f.seekg(offset);
+    for (uint32_t y=0;y<out.height;++y) {
+        f.read((char*)row.data(),stride); if (!f) return false;
+        uint32_t dstY=height>0 ? out.height-1-y : y;
+        for (uint32_t x=0;x<out.width;++x) {
+            size_t d=((size_t)dstY*out.width+x)*4, s=(size_t)x*bytesPerPixel;
+            if (bpp == 24) {
+                out.rgba[d]=row[s+2]; out.rgba[d+1]=row[s+1]; out.rgba[d+2]=row[s]; out.rgba[d+3]=255;
+            } else {
+                uint32_t pixel=0; std::memcpy(&pixel,row.data()+s,sizeof(pixel));
+                out.rgba[d]=readMaskedChannel(pixel,redMask,255);
+                out.rgba[d+1]=readMaskedChannel(pixel,greenMask,255);
+                out.rgba[d+2]=readMaskedChannel(pixel,blueMask,255);
+                out.rgba[d+3]=readMaskedChannel(pixel,alphaMask,255);
+            }
+        }
+    }
+    return true;
+}
 
 // ===========================================================================
 // Вспомогательные функции
@@ -623,6 +693,7 @@ static bool upload(VkBuffer dst, const void* data, VkDeviceSize size) {
     if (vmaCreateBuffer(ctx.allocator, &bci, &aci, &staging, &sa, &ai) != VK_SUCCESS)
         return false;
     memcpy(ai.pMappedData, data, size);
+    vmaFlushAllocation(ctx.allocator, sa, 0, size);
 
     VkCommandPool pool;
     VkCommandPoolCreateInfo cpi{};
@@ -689,6 +760,51 @@ static bool createGpuMesh(const MeshData& md, GpuMesh& outMesh) {
     return true;
 }
 
+static bool createTexture(const char* path, GpuTexture& texture) {
+    auto& ctx = graphics::internal::context;
+    BmpPixels pixels;
+    if (!loadBmp(path, pixels)) { std::cerr << "Cannot load texture: " << path << "\n"; return false; }
+    VkBuffer staging=VK_NULL_HANDLE; VmaAllocation stagingAlloc=VK_NULL_HANDLE;
+    VkBufferCreateInfo bci{}; bci.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size=pixels.rgba.size(); bci.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT; bci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo aci{}; aci.usage=VMA_MEMORY_USAGE_AUTO;
+    aci.flags=VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT|VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo ai{};
+    if (vmaCreateBuffer(ctx.allocator,&bci,&aci,&staging,&stagingAlloc,&ai)!=VK_SUCCESS) return false;
+    memcpy(ai.pMappedData,pixels.rgba.data(),pixels.rgba.size());
+    vmaFlushAllocation(ctx.allocator,stagingAlloc,0,pixels.rgba.size());
+    VkImageCreateInfo ici{}; ici.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO; ici.imageType=VK_IMAGE_TYPE_2D;
+    ici.format=VK_FORMAT_R8G8B8A8_SRGB; ici.extent={pixels.width,pixels.height,1}; ici.mipLevels=1; ici.arrayLayers=1;
+    ici.samples=VK_SAMPLE_COUNT_1_BIT; ici.tiling=VK_IMAGE_TILING_OPTIMAL;
+    ici.usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT; ici.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo imageAci{}; imageAci.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(ctx.allocator,&ici,&imageAci,&texture.image,&texture.allocation,nullptr)!=VK_SUCCESS) { vmaDestroyBuffer(ctx.allocator,staging,stagingAlloc); return false; }
+    VkCommandPool pool=VK_NULL_HANDLE; VkCommandPoolCreateInfo pci{}; pci.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags=VK_COMMAND_POOL_CREATE_TRANSIENT_BIT; pci.queueFamilyIndex=ctx.graphics_queue_index;
+    if (vkCreateCommandPool(ctx.device,&pci,nullptr,&pool)!=VK_SUCCESS) return false;
+    VkCommandBuffer cmd=VK_NULL_HANDLE; VkCommandBufferAllocateInfo cai{}; cai.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool=pool; cai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount=1;
+    vkAllocateCommandBuffers(ctx.device,&cai,&cmd);
+    VkCommandBufferBeginInfo begin{}; begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd,&begin);
+    VkImageMemoryBarrier barrier{}; barrier.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED; barrier.image=texture.image;
+    barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}; barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
+    VkBufferImageCopy copy{}; copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; copy.imageExtent={pixels.width,pixels.height,1};
+    vkCmdCopyBufferToImage(cmd,staging,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
+    barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
+    vkEndCommandBuffer(cmd); VkSubmitInfo submit{}; submit.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO; submit.commandBufferCount=1; submit.pCommandBuffers=&cmd;
+    vkQueueSubmit(ctx.graphics_queue,1,&submit,VK_NULL_HANDLE); vkQueueWaitIdle(ctx.graphics_queue);
+    vkDestroyCommandPool(ctx.device,pool,nullptr); vmaDestroyBuffer(ctx.allocator,staging,stagingAlloc);
+    VkImageViewCreateInfo vci{}; vci.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; vci.image=texture.image; vci.viewType=VK_IMAGE_VIEW_TYPE_2D;
+    vci.format=VK_FORMAT_R8G8B8A8_SRGB; vci.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    return vkCreateImageView(ctx.device,&vci,nullptr,&texture.view)==VK_SUCCESS;
+}
+
 static void destroyGpuMesh(GpuMesh& mesh) {
     auto& ctx = graphics::internal::context;
     if (mesh.indexBuffer)  { vmaDestroyBuffer(ctx.allocator, mesh.indexBuffer, mesh.indexAlloc); mesh.indexBuffer = VK_NULL_HANDLE; }
@@ -736,6 +852,15 @@ bool initialize() {
         sl.animated = false;
         g_spot_lights.push_back(sl);
     }
+
+    // Текстуры загружаются из файлов рядом с приложением.
+    const char* texturePaths[] = { "assets/marble.bmp", "assets/circuit.bmp", "assets/checker.bmp", "begemot.bmp", "donat.bmp", "grass.bmp", "assets/specular.bmp", "assets/emissive.bmp" };
+    for (size_t i=0;i<g_textures.size();++i) if (!createTexture(texturePaths[i],g_textures[i])) return false;
+    VkSamplerCreateInfo samplerInfo{}; samplerInfo.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerInfo.magFilter=VK_FILTER_LINEAR; samplerInfo.minFilter=VK_FILTER_LINEAR;
+    samplerInfo.addressModeU=VK_SAMPLER_ADDRESS_MODE_REPEAT; samplerInfo.addressModeV=VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT; samplerInfo.maxLod=0.0f;
+    if (vkCreateSampler(ctx.device,&samplerInfo,nullptr,&g_texture_sampler)!=VK_SUCCESS) return false;
 
     // 2. Создаем меши (Тор, Пол, Сфера для маркеров света)
     if (!createGpuMesh(buildTorus(1.0f, 0.38f, 48, 24), g_mesh_torus)) {
@@ -841,6 +966,7 @@ bool initialize() {
         VkDescriptorSetLayoutBinding b{};
         b.binding = 0; b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         b.descriptorCount = 1; b.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 
         VkDescriptorSetLayoutCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -850,18 +976,28 @@ bool initialize() {
         }
     }
 
+    // Set 2 (материал): альбедо, specular и emissive изображения.
+    {
+        VkDescriptorSetLayoutBinding b[3]{};
+        for (uint32_t i=0;i<3;++i) { b[i].binding=i; b[i].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; b[i].descriptorCount=1; b[i].stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT; }
+        VkDescriptorSetLayoutCreateInfo ci{}; ci.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO; ci.bindingCount=3; ci.pBindings=b;
+        if (vkCreateDescriptorSetLayout(ctx.device,&ci,nullptr,&g_material_desc_layout)!=VK_SUCCESS) return false;
+    }
+
     // 6. Пул дескрипторов и создание дескрипторных сетов
     {
-        VkDescriptorPoolSize ps[2]{};
+        VkDescriptorPoolSize ps[3]{};
         ps[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        ps[0].descriptorCount = 1 + MAX_MODEL_SLOTS;
+        ps[0].descriptorCount = 1;
         ps[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         ps[1].descriptorCount = 2;
+        ps[2].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; ps[2].descriptorCount=1;
 
         VkDescriptorPoolCreateInfo pci{};
         pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        pci.maxSets = 1 + MAX_MODEL_SLOTS;
-        pci.poolSizeCount = 2; pci.pPoolSizes = ps;
+        VkDescriptorPoolSize ps3{}; ps3.type=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ps3.descriptorCount=(uint32_t)(ALBEDO_TEXTURE_COUNT * 3);
+        pci.maxSets = 1 + 1 + (uint32_t)ALBEDO_TEXTURE_COUNT;
+        VkDescriptorPoolSize allPools[4]={ps[0],ps[1],ps[2],ps3}; pci.poolSizeCount = 4; pci.pPoolSizes = allPools;
         if (vkCreateDescriptorPool(ctx.device, &pci, nullptr, &g_desc_pool) != VK_SUCCESS) {
             std::cerr << "Descriptor pool failed\n"; return false;
         }
@@ -895,46 +1031,38 @@ bool initialize() {
         vkUpdateDescriptorSets(ctx.device, 3, wr, 0, nullptr);
 
         // Выделение слотов для Set 1 (Модели)
-        g_model_slots.resize(MAX_MODEL_SLOTS);
-        for (uint32_t i = 0; i < MAX_MODEL_SLOTS; ++i) {
-            auto& slot = g_model_slots[i];
-            VkBufferCreateInfo bci{};
-            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bci.size  = sizeof(GpuModelUBO);
-            bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            VmaAllocationCreateInfo aci{};
-            aci.usage = VMA_MEMORY_USAGE_AUTO;
-            aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-            VmaAllocationInfo ai;
-            if (vmaCreateBuffer(ctx.allocator, &bci, &aci, &slot.ubo, &slot.alloc, &ai) != VK_SUCCESS) {
-                std::cerr << "Model UBO slot " << i << " failed\n"; return false;
-            }
-            slot.mapped = ai.pMappedData;
+        VkPhysicalDeviceProperties deviceProperties{}; vkGetPhysicalDeviceProperties(ctx.physical_device,&deviceProperties);
+        VkDeviceSize alignment=deviceProperties.limits.minUniformBufferOffsetAlignment;
+        g_model_ubo_stride=(sizeof(GpuModelUBO)+alignment-1)/alignment*alignment;
+        VkBufferCreateInfo modelBci{}; modelBci.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO; modelBci.size=g_model_ubo_stride*MAX_MODEL_SLOTS;
+        modelBci.usage=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT; modelBci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo modelAci{}; modelAci.usage=VMA_MEMORY_USAGE_AUTO; modelAci.flags=VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT|VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo modelAi{};
+        if (vmaCreateBuffer(ctx.allocator,&modelBci,&modelAci,&g_model_ubo_buffer,&g_model_ubo_alloc,&modelAi)!=VK_SUCCESS) return false;
+        g_model_ubo_mapped=modelAi.pMappedData;
+        VkDescriptorSetAllocateInfo mai{}; mai.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO; mai.descriptorPool=g_desc_pool;
+        mai.descriptorSetCount=1; mai.pSetLayouts=&g_model_desc_layout;
+        if (vkAllocateDescriptorSets(ctx.device,&mai,&g_model_desc_set)!=VK_SUCCESS) return false;
+        VkDescriptorBufferInfo mbi{g_model_ubo_buffer,0,sizeof(GpuModelUBO)}; VkWriteDescriptorSet mwr{};
+        mwr.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; mwr.dstSet=g_model_desc_set; mwr.dstBinding=0; mwr.descriptorCount=1;
+        mwr.descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; mwr.pBufferInfo=&mbi; vkUpdateDescriptorSets(ctx.device,1,&mwr,0,nullptr);
 
-            VkDescriptorSetAllocateInfo mai{};
-            mai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            mai.descriptorPool = g_desc_pool; mai.descriptorSetCount = 1;
-            mai.pSetLayouts = &g_model_desc_layout;
-            if (vkAllocateDescriptorSets(ctx.device, &mai, &slot.desc_set) != VK_SUCCESS) {
-                std::cerr << "Model descriptor set alloc failed\n"; return false;
-            }
-
-            VkDescriptorBufferInfo mbi{ slot.ubo, 0, sizeof(GpuModelUBO) };
-            VkWriteDescriptorSet mwr{};
-            mwr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            mwr.dstSet = slot.desc_set; mwr.dstBinding = 0; mwr.descriptorCount = 1;
-            mwr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; mwr.pBufferInfo = &mbi;
-            vkUpdateDescriptorSets(ctx.device, 1, &mwr, 0, nullptr);
-        }
+        VkDescriptorSetLayout matLayouts[ALBEDO_TEXTURE_COUNT]{};
+        for (size_t i=0;i<ALBEDO_TEXTURE_COUNT;++i) matLayouts[i]=g_material_desc_layout;
+        VkDescriptorSetAllocateInfo matAi{}; matAi.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO; matAi.descriptorPool=g_desc_pool; matAi.descriptorSetCount=(uint32_t)ALBEDO_TEXTURE_COUNT; matAi.pSetLayouts=matLayouts;
+        if (vkAllocateDescriptorSets(ctx.device,&matAi,g_material_desc_sets)!=VK_SUCCESS) return false;
+        for (size_t m=0;m<ALBEDO_TEXTURE_COUNT;++m) { VkDescriptorImageInfo ii[3]={{g_texture_sampler,g_textures[m].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},{g_texture_sampler,g_textures[6].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},{g_texture_sampler,g_textures[7].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}}; VkWriteDescriptorSet imageWrites[3]{};
+            for (int b=0;b<3;++b) { imageWrites[b].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; imageWrites[b].dstSet=g_material_desc_sets[m]; imageWrites[b].dstBinding=b; imageWrites[b].descriptorCount=1; imageWrites[b].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; imageWrites[b].pImageInfo=&ii[b]; }
+            vkUpdateDescriptorSets(ctx.device,3,imageWrites,0,nullptr); }
     }
 
     // 7. Макет конвейера (Pipeline Layout): Set 0 = Scene, Set 1 = Model
     {
-        VkDescriptorSetLayout set_layouts[2] = { g_scene_desc_layout, g_model_desc_layout };
+        VkDescriptorSetLayout set_layouts[3] = { g_scene_desc_layout, g_model_desc_layout, g_material_desc_layout };
         VkPipelineLayoutCreateInfo pli{};
         pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-        pli.setLayoutCount = 2; pli.pSetLayouts = set_layouts;
+        VkPushConstantRange push{}; push.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT; push.offset=0; push.size=16;
+        pli.setLayoutCount = 3; pli.pSetLayouts = set_layouts; pli.pushConstantRangeCount=1; pli.pPushConstantRanges=&push;
         if (vkCreatePipelineLayout(ctx.device, &pli, nullptr, &g_pipe_layout) != VK_SUCCESS) {
             std::cerr << "Pipeline layout failed\n"; return false;
         }
@@ -955,15 +1083,16 @@ bool initialize() {
         VkVertexInputBindingDescription bind{};
         bind.binding = 0; bind.stride = sizeof(Vertex); bind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-        VkVertexInputAttributeDescription attrs[3]{};
+        VkVertexInputAttributeDescription attrs[4]{};
         attrs[0] = { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Vertex, pos)    };
         attrs[1] = { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Vertex, normal) };
         attrs[2] = { 2, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof(Vertex, color)  };
+        attrs[3] = { 3, 0, VK_FORMAT_R32G32_SFLOAT, (uint32_t)offsetof(Vertex, uv) };
 
         VkPipelineVertexInputStateCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vi.vertexBindingDescriptionCount = 1;   vi.pVertexBindingDescriptions = &bind;
-        vi.vertexAttributeDescriptionCount = 3; vi.pVertexAttributeDescriptions = attrs;
+        vi.vertexAttributeDescriptionCount = 4; vi.pVertexAttributeDescriptions = attrs;
 
         VkPipelineViewportStateCreateInfo vps{};
         vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -1050,10 +1179,10 @@ void shutdown() {
     if (g_model_desc_layout) vkDestroyDescriptorSetLayout(ctx.device, g_model_desc_layout, nullptr);
     if (g_scene_desc_layout) vkDestroyDescriptorSetLayout(ctx.device, g_scene_desc_layout, nullptr);
 
-    for (auto& slot : g_model_slots) {
-        if (slot.ubo) vmaDestroyBuffer(ctx.allocator, slot.ubo, slot.alloc);
-    }
-    g_model_slots.clear();
+    if (g_model_ubo_buffer) vmaDestroyBuffer(ctx.allocator,g_model_ubo_buffer,g_model_ubo_alloc);
+    if (g_texture_sampler) vkDestroySampler(ctx.device,g_texture_sampler,nullptr);
+    if (g_material_desc_layout) vkDestroyDescriptorSetLayout(ctx.device,g_material_desc_layout,nullptr);
+    for (auto& t:g_textures) { if (t.view) vkDestroyImageView(ctx.device,t.view,nullptr); if (t.image) vmaDestroyImage(ctx.allocator,t.image,t.allocation); }
 
     if (g_spot_ssbo_buffer ) vmaDestroyBuffer(ctx.allocator, g_spot_ssbo_buffer,  g_spot_ssbo_alloc);
     if (g_point_ssbo_buffer) vmaDestroyBuffer(ctx.allocator, g_point_ssbo_buffer, g_point_ssbo_alloc);
@@ -1078,7 +1207,7 @@ void update(double time) {
     // ---- Графический интерфейс ImGUI ----
     ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(440, 680), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Лабораторная №2: Камера и Освещение (Вариант 7)");
+    ImGui::Begin("Лабораторная №3: Текстурирование (Вариант 7)");
 
     // 1. Управление камерой
     if (ImGui::CollapsingHeader("Камера (Camera)", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1238,7 +1367,10 @@ void update(double time) {
     // 5. Материалы Блинн-Фонга (Тор и Пол)
     if (ImGui::CollapsingHeader("Материалы (Блинн-Фонг)", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1.0f), "Материал Тора:");
-        ImGui::Checkbox("Радужная раскраска вершин", &g_torus_rainbow);
+        const char* textureNames[] = { "Мрамор", "Неоновые линии", "Шахматная плитка", "Begemot", "Donat", "Grass" };
+        ImGui::Combo("Текстура тора", &g_torus_texture, textureNames, (int)ALBEDO_TEXTURE_COUNT);
+        ImGui::Checkbox("Анимированное сэмплирование", &g_texture_effect);
+        ImGui::SliderFloat("Скорость текстурного эффекта", &g_texture_effect_speed, 0.0f, 4.0f);
         ImGui::ColorEdit3("Альбедо (Albedo)##torus", g_torus_albedo);
         ImGui::ColorEdit3("Цвет блика (Specular)##torus", g_torus_specular);
         ImGui::SliderFloat("Коэфф. блика (Shininess)##torus", &g_torus_shininess, 2.0f, 256.0f, "%.1f");
@@ -1247,6 +1379,7 @@ void update(double time) {
         ImGui::TextColored(ImVec4(0.8f, 0.85f, 0.9f, 1.0f), "Материал Пола / Сцены:");
         ImGui::Checkbox("Отрисовывать пол сцены", &g_floor_enabled);
         if (g_floor_enabled) {
+            ImGui::Combo("Текстура пола", &g_floor_texture, textureNames, (int)ALBEDO_TEXTURE_COUNT);
             ImGui::ColorEdit3("Альбедо пола##floor", g_floor_albedo);
             ImGui::ColorEdit3("Блик пола##floor", g_floor_specular);
             ImGui::SliderFloat("Коэфф. блика пола##floor", &g_floor_shininess, 2.0f, 128.0f, "%.1f");
@@ -1463,17 +1596,10 @@ void render(const graphics::internal::FrameData& fd) {
         torusUbo.model = model;
         torusUbo.normalMatrix = mat4_normal_matrix(model);
 
-        if (g_torus_rainbow) {
-            torusUbo.albedo[0] = g_torus_albedo[0];
-            torusUbo.albedo[1] = g_torus_albedo[1];
-            torusUbo.albedo[2] = g_torus_albedo[2];
-            torusUbo.albedo[3] = 1.0f;
-        } else {
-            torusUbo.albedo[0] = g_torus_albedo[0];
-            torusUbo.albedo[1] = g_torus_albedo[1];
-            torusUbo.albedo[2] = g_torus_albedo[2];
-            torusUbo.albedo[3] = 0.0f; // Умножение на цвет вершин
-        }
+        torusUbo.albedo[0] = g_torus_albedo[0];
+        torusUbo.albedo[1] = g_torus_albedo[1];
+        torusUbo.albedo[2] = g_torus_albedo[2];
+        torusUbo.albedo[3] = 1.0f;
 
         torusUbo.specular[0] = g_torus_specular[0];
         torusUbo.specular[1] = g_torus_specular[1];
@@ -1485,10 +1611,9 @@ void render(const graphics::internal::FrameData& fd) {
         torusUbo.emissive[2] = 0.0f;
         torusUbo.emissive[3] = 0.0f; // Освещается по Блинн-Фонгу
 
-        memcpy(g_model_slots[currentSlot].mapped, &torusUbo, sizeof(GpuModelUBO));
+        memcpy((char*)g_model_ubo_mapped + currentSlot*g_model_ubo_stride, &torusUbo, sizeof(GpuModelUBO));
         // Привязываем дескрипторный набор модели (Set 1)
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 1, 1,
-                                &g_model_slots[currentSlot].desc_set, 0, nullptr);
+        { uint32_t dyn=(uint32_t)(currentSlot*g_model_ubo_stride); vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,1,1,&g_model_desc_set,1,&dyn); VkDescriptorSet mat=g_material_desc_sets[g_torus_texture]; vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,2,1,&mat,0,nullptr); float pc[4]={g_texture_effect?1.f:0.f,g_total_time,g_texture_effect_speed,0.f}; vkCmdPushConstants(cmd,g_pipe_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),pc); }
         currentSlot++;
 
         vkCmdBindVertexBuffers(cmd, 0, 1, &g_mesh_torus.vertexBuffer, &offset);
@@ -1517,9 +1642,8 @@ void render(const graphics::internal::FrameData& fd) {
         floorUbo.emissive[2] = 0.0f;
         floorUbo.emissive[3] = 0.0f; // Освещается по Блинн-Фонгу
 
-        memcpy(g_model_slots[currentSlot].mapped, &floorUbo, sizeof(GpuModelUBO));
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 1, 1,
-                                &g_model_slots[currentSlot].desc_set, 0, nullptr);
+        memcpy((char*)g_model_ubo_mapped + currentSlot*g_model_ubo_stride, &floorUbo, sizeof(GpuModelUBO));
+        { uint32_t dyn=(uint32_t)(currentSlot*g_model_ubo_stride); vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,1,1,&g_model_desc_set,1,&dyn); VkDescriptorSet mat=g_material_desc_sets[g_floor_texture]; vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,2,1,&mat,0,nullptr); float pc[4]={0.f,g_total_time,0.f,0.f}; vkCmdPushConstants(cmd,g_pipe_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),pc); }
         currentSlot++;
 
         vkCmdBindVertexBuffers(cmd, 0, 1, &g_mesh_floor.vertexBuffer, &offset);
@@ -1544,9 +1668,8 @@ void render(const graphics::internal::FrameData& fd) {
             gizmoUbo.emissive[2] = pl.color[2];
             gizmoUbo.emissive[3] = 1.0f; // Unlit (чистый цвет без Блинн-Фонга)
 
-            memcpy(g_model_slots[currentSlot].mapped, &gizmoUbo, sizeof(GpuModelUBO));
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 1, 1,
-                                    &g_model_slots[currentSlot].desc_set, 0, nullptr);
+            memcpy((char*)g_model_ubo_mapped + currentSlot*g_model_ubo_stride, &gizmoUbo, sizeof(GpuModelUBO));
+            { uint32_t dyn=(uint32_t)(currentSlot*g_model_ubo_stride); vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,1,1,&g_model_desc_set,1,&dyn); VkDescriptorSet mat=g_material_desc_sets[2]; vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,2,1,&mat,0,nullptr); float pc[4]={0.f,g_total_time,0.f,0.f}; vkCmdPushConstants(cmd,g_pipe_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),pc); }
             currentSlot++;
             vkCmdDrawIndexed(cmd, g_mesh_sphere.indexCount, 1, 0, 0, 0);
         }
@@ -1563,9 +1686,8 @@ void render(const graphics::internal::FrameData& fd) {
             gizmoUbo.emissive[2] = sl.color[2];
             gizmoUbo.emissive[3] = 1.0f; // Unlit
 
-            memcpy(g_model_slots[currentSlot].mapped, &gizmoUbo, sizeof(GpuModelUBO));
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 1, 1,
-                                    &g_model_slots[currentSlot].desc_set, 0, nullptr);
+            memcpy((char*)g_model_ubo_mapped + currentSlot*g_model_ubo_stride, &gizmoUbo, sizeof(GpuModelUBO));
+            { uint32_t dyn=(uint32_t)(currentSlot*g_model_ubo_stride); vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,1,1,&g_model_desc_set,1,&dyn); VkDescriptorSet mat=g_material_desc_sets[2]; vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,2,1,&mat,0,nullptr); float pc[4]={0.f,g_total_time,0.f,0.f}; vkCmdPushConstants(cmd,g_pipe_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),pc); }
             currentSlot++;
             vkCmdDrawIndexed(cmd, g_mesh_sphere.indexCount, 1, 0, 0, 0);
         }
@@ -1638,10 +1760,9 @@ void render(const graphics::internal::FrameData& fd) {
             lineUbo.emissive[2] = 1.0f;
             lineUbo.emissive[3] = 1.0f; // Unlit белые линии
 
-            memcpy(g_model_slots[currentSlot].mapped, &lineUbo, sizeof(GpuModelUBO));
+            memcpy((char*)g_model_ubo_mapped + currentSlot*g_model_ubo_stride, &lineUbo, sizeof(GpuModelUBO));
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_line_pipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 1, 1,
-                                    &g_model_slots[currentSlot].desc_set, 0, nullptr);
+            { uint32_t dyn=(uint32_t)(currentSlot*g_model_ubo_stride); vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,1,1,&g_model_desc_set,1,&dyn); VkDescriptorSet mat=g_material_desc_sets[2]; vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,g_pipe_layout,2,1,&mat,0,nullptr); float pc[4]={0.f,g_total_time,0.f,0.f}; vkCmdPushConstants(cmd,g_pipe_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),pc); }
             currentSlot++;
 
             vkCmdBindVertexBuffers(cmd, 0, 1, &g_line_vb, &offset);
@@ -1649,6 +1770,7 @@ void render(const graphics::internal::FrameData& fd) {
         }
     }
 
+    if (currentSlot) vmaFlushAllocation(ctx.allocator,g_model_ubo_alloc,0,currentSlot*g_model_ubo_stride);
     vkCmdEndRenderPass(cmd);
     vkEndCommandBuffer(cmd);
 }

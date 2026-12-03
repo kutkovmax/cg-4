@@ -4,9 +4,14 @@
 layout(location = 0) in vec3 fragNormal; // Вектор нормали в текущей точке
 layout(location = 1) in vec3 fragPos;    // Координаты текущей точки в мировом пространстве
 layout(location = 2) in vec3 fragColor;  // Интерполированный цвет вершины
+layout(location = 3) in vec2 fragUV;
 
 // Выходной цвет пикселя на экране
 layout(location = 0) out vec4 outColor;
+layout(set=2,binding=0) uniform sampler2D albedoTexture;
+layout(set=2,binding=1) uniform sampler2D specularTexture;
+layout(set=2,binding=2) uniform sampler2D emissiveTexture;
+layout(push_constant) uniform TextureEffect { float enabled; float time; float speed; float pad; } effect;
 
 // Структуры для источников освещения
 struct DirectionalLight {
@@ -71,8 +76,16 @@ void main() {
     vec3 V = normalize(scene.cameraPos.xyz - fragPos); // Вектор направления взгляда (на камеру)
 
     // Определение цвета альбедо: умножаем на цвет вершины
-    vec3 albedoColor = model.albedo.rgb * fragColor;
-    vec3 specColor   = model.specular.rgb;
+    vec2 uv = fragUV;
+    vec3 texel = texture(albedoTexture, uv).rgb;
+    if (effect.enabled > 0.5) {
+        vec2 drift = vec2(effect.time * effect.speed * 0.035, sin(effect.time * effect.speed) * 0.08);
+        vec3 secondSample = texture(albedoTexture, uv * 1.7 + drift).rgb;
+        texel *= mix(vec3(0.65), secondSample * 1.4, 0.5);
+    }
+    vec3 albedoColor = model.albedo.rgb * texel;
+    vec3 specColor   = model.specular.rgb * texture(specularTexture, uv).rgb;
+    vec3 emissiveMap = texture(emissiveTexture, uv).rgb;
     float shininess  = max(model.specular.w, 1.0); // Показатель степени для остроты блика
 
     // 2. Фоновое освещение (Ambient Light)
@@ -163,6 +176,6 @@ void main() {
     }
 
     // Итоговый цвет пикселя: фоновый + рассеянный + блики + свечение
-    vec3 finalColor = ambient + diffuse + specular + model.emissive.rgb;
+    vec3 finalColor = ambient + diffuse + specular + model.emissive.rgb + emissiveMap;
     outColor = vec4(finalColor, 1.0);
 }

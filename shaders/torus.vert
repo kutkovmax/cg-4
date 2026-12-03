@@ -4,6 +4,7 @@
 layout(location = 0) in vec3 inPosition; // Позиция вершины (X, Y, Z) в локальных координатах
 layout(location = 1) in vec3 inNormal;   // Нормаль вершины (процедурно сгенерированная)
 layout(location = 2) in vec3 inColor;    // Процедурный цвет вершины (радужный градиент или белый)
+layout(location = 3) in vec2 inUV;
 
 // Структура направленного источника света
 struct DirectionalLight {
@@ -38,6 +39,7 @@ layout(set = 1, binding = 0) uniform ModelUBO {
 layout(location = 0) out vec3 fragNormal; // Нормаль в мировых координатах
 layout(location = 1) out vec3 fragPos;    // Координаты фрагмента в мировом пространстве
 layout(location = 2) out vec3 fragColor;  // Базовый цвет вершины
+layout(location = 3) out vec2 fragUV;
 
 void main() {
     // 1. Переводим локальную позицию вершины в мировое пространство
@@ -49,6 +51,7 @@ void main() {
     
     // 3. Передаем процедурный цвет во фрагментный шейдер
     fragColor = inColor;
+    fragUV = inUV;
     
     // 4. Финальная позиция на экране: перевод из мировых координат в clip space
     gl_Position = scene.proj * scene.view * worldPos;

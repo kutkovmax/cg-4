@@ -11,6 +11,8 @@ layout(location = 0) out vec4 outColor;
 layout(set=2,binding=0) uniform sampler2D albedoTexture;
 layout(set=2,binding=1) uniform sampler2D specularTexture;
 layout(set=2,binding=2) uniform sampler2D emissiveTexture;
+layout(set=0,binding=3) uniform sampler2DShadow sunShadowMap;
+layout(set=0,binding=4) uniform sampler2DShadow spotShadowMap;
 layout(push_constant) uniform TextureEffect { float enabled; float time; float speed; float pad; } effect;
 
 // Структуры для источников освещения
@@ -44,6 +46,9 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     int numSpotLights;        // Число активных прожекторов
     int pad0;
     int pad1;
+    mat4 sunShadowMatrix;
+    mat4 spotShadowMatrix;
+    vec4 shadowOptions; // x: sun, y: spotlight
 } scene;
 
 // Storage-буферы (SSBO) для динамических массивов источников без фиксированного лимита в шейдере
@@ -63,6 +68,20 @@ layout(set = 1, binding = 0) uniform ModelUBO {
     vec4 specular;     // rgb: цвет зеркального блика, w: коэффициент блеска (shininess)
     vec4 emissive;     // rgb: цвет самосвечения, w: флаг unlit (1.0 = рисовать чистым цветом без освещения)
 } model;
+
+float shadowVisibility(sampler2DShadow shadowMap, mat4 lightMatrix, vec3 worldPos) {
+    vec4 projected = lightMatrix * vec4(worldPos, 1.0);
+    vec3 uvz = projected.xyz / projected.w;
+    uvz.xy = uvz.xy * 0.5 + 0.5;
+    if (uvz.z <= 0.0 || uvz.z >= 1.0 ||
+        any(lessThan(uvz.xy, vec2(0.0))) || any(greaterThan(uvz.xy, vec2(1.0)))) return 1.0;
+    vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+    float visibility = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+            visibility += texture(shadowMap, vec3(uvz.xy + vec2(x, y) * texel, uvz.z));
+    return visibility / 9.0;
+}
 
 void main() {
     // 1. Проверка на unlit-фигуру:
@@ -105,8 +124,10 @@ void main() {
         float specFactor = (NdotL > 0.0) ? pow(NdotH, shininess) : 0.0;
 
         vec3 lightEnergy = scene.dirLight.color.rgb * scene.dirLight.color.w;
-        diffuse += NdotL * albedoColor * lightEnergy;
-        specular += specFactor * specColor * lightEnergy;
+        float visibility = scene.shadowOptions.x > 0.5
+            ? shadowVisibility(sunShadowMap, scene.sunShadowMatrix, fragPos) : 1.0;
+        diffuse += visibility * NdotL * albedoColor * lightEnergy;
+        specular += visibility * specFactor * specColor * lightEnergy;
     }
 
     // 4. Точечные источники света (Point Lights из SSBO)
@@ -171,6 +192,8 @@ void main() {
         float specFactor = (NdotL > 0.0) ? pow(NdotH, shininess) : 0.0;
 
         vec3 lightEnergy = spotLights[i].color.rgb * spotLights[i].color.w * attenuation * spotIntensity;
+        if (i == 0 && scene.shadowOptions.y > 0.5)
+            lightEnergy *= shadowVisibility(spotShadowMap, scene.spotShadowMatrix, fragPos);
         diffuse += NdotL * albedoColor * lightEnergy;
         specular += specFactor * specColor * lightEnergy;
     }

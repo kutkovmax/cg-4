@@ -24,6 +24,9 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     int numSpotLights;        // Количество активных прожекторов
     int pad0;                 // Выравнивание по стандарту std140
     int pad1;                 // Выравнивание по стандарту std140
+    mat4 sunShadowMatrix;
+    mat4 spotShadowMatrix;
+    vec4 shadowOptions;
 } scene;
 
 // Набор дескрипторов 1 (Set 1): Данные конкретной модели/объекта

@@ -1,5 +1,23 @@
 # 🌋 Vulkan Starter App
 
+## Lab 4: shadow mapping
+
+The torus and floor cast real-time shadows from the directional light and the first spotlight.
+Each frame builds two 2048 × 2048 depth maps with Vulkan dynamic rendering. The main
+fragment shader reads them through depth-comparison samplers and uses 3 × 3 PCF for
+softer edges. The **Тени** panel controls both lights' shadows, the sun projection
+coverage, and depth bias.
+
+A Vulkan 1.3 GPU with `dynamicRendering` support is required. The Intel UHD 620
+driver reporting Vulkan 1.2 cannot run this lab, even though the project compiles.
+
+On Windows, run from the project root after configuring `build-debug`:
+
+```powershell
+$vsdevcmd = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat"
+cmd /c "call `"$vsdevcmd`" -arch=amd64 && cmake --build build-debug && build-debug\vulkan-starter-app.exe"
+```
+
 ## Getting started
 
 You need C++ compiler, Vulkan SDK and CMake installed before you can build this project.
@@ -15,7 +33,7 @@ can build this example code without a hassle!
 
 <ins>**1. Downloading the repository**</ins>
 
-Start by cloning the repository with `git clone --depth 1 https://github.com/vladeemerr/vulkan-starter-app`
+Start by cloning the repository with `git clone https://github.com/kutkovmax/cg-3.git`
 
 This repository does not contain any submodules, it utilizes CMake's `FetchContent` feature instead.
 

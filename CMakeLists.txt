@@ -103,6 +103,7 @@ if(GLSLC_FOUND)
 	# Compile torus shaders
 	compile_shader(torus.vert)
 	compile_shader(torus.frag)
+	compile_shader(shadow.vert)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

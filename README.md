@@ -2,14 +2,27 @@
 
 ## Lab 4: shadow mapping
 
-The torus and floor cast real-time shadows from the directional light and the first spotlight.
-Each frame builds two 2048 × 2048 depth maps with Vulkan dynamic rendering. The main
+The exhibition room contains a central torus, a stone plinth, side sculptures, columns,
+and walls. All scene geometry casts real-time shadows from the directional light and
+the first spotlight. Each frame builds two 2048 × 2048 depth maps. The main
 fragment shader reads them through depth-comparison samplers and uses 3 × 3 PCF for
 softer edges. The **Тени** panel controls both lights' shadows, the sun projection
 coverage, and depth bias.
 
-A Vulkan 1.3 GPU with `dynamicRendering` support is required. The Intel UHD 620
-driver reporting Vulkan 1.2 cannot run this lab, even though the project compiles.
+On Vulkan 1.3 GPUs, shadow maps use the dynamic rendering path required by the lab.
+On Vulkan 1.2 GPUs without `VK_KHR_dynamic_rendering`, the app uses a compatible
+depth-only render pass so the same scene can be viewed and adjusted.
+
+For a presentation, press **Tab** to hide or show the settings panel. Select **Ходьба**
+in the camera section, then press **F** or right-click the scene to capture the mouse.
+Use **WASD** to walk, **Shift** to move faster, and **Esc** to release the mouse. The
+camera stays at eye height inside the gallery.
+Hold **left mouse button** to fire the gallery blaster. Ammunition is unlimited;
+projectiles leave visible impacts on the room and sculptures.
+Pass `--walk` to the executable to start directly in the first-person view.
+For a shadow demonstration, select **Солнце** or **Прожектор** in the **Тени** panel;
+the other lights are temporarily suppressed so the chosen shadow is easy to see.
+The same presets can be started with `--sun-demo` or `--spot-demo`.
 
 On Windows, run from the project root after configuring `build-debug`:
 

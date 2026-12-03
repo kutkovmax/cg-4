@@ -64,7 +64,7 @@ layout(std430, set = 0, binding = 2) readonly buffer SpotLightBuffer {
 layout(set = 1, binding = 0) uniform ModelUBO {
     mat4 model;        // Матрица трансформации модели
     mat4 normalMatrix; // Матрица нормалей
-    vec4 albedo;       // rgb: цвет альбедо (диффузный цвет)
+    vec4 albedo;       // rgb: цвет альбедо, w: интенсивность emissive-карты
     vec4 specular;     // rgb: цвет зеркального блика, w: коэффициент блеска (shininess)
     vec4 emissive;     // rgb: цвет самосвечения, w: флаг unlit (1.0 = рисовать чистым цветом без освещения)
 } model;
@@ -199,6 +199,6 @@ void main() {
     }
 
     // Итоговый цвет пикселя: фоновый + рассеянный + блики + свечение
-    vec3 finalColor = ambient + diffuse + specular + model.emissive.rgb + emissiveMap;
+    vec3 finalColor = ambient + diffuse + specular + model.emissive.rgb + emissiveMap * model.albedo.w;
     outColor = vec4(finalColor, 1.0);
 }

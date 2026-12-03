@@ -413,12 +413,25 @@ bool initialize(GLFWwindow* const window) {
 					 .set_required_features_13(features13)
 						 .require_present()
 						 .select();
+	context.dynamic_rendering = bool(pds_result);
+	if (!pds_result) {
+		vkb::PhysicalDeviceSelector fallback(vkb_instance, vk_surface);
+		pds_result = fallback.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
+						 .set_minimum_version(1, 1)
+						 .require_present()
+						 .select();
+	}
 	if (!pds_result) {
 		std::cerr << pds_result.error().message() << '\n';
 		return false;
 	}
 
 	auto vkb_physical_device = pds_result.value();
+	VkPhysicalDeviceProperties selected_properties{};
+	vkGetPhysicalDeviceProperties(vkb_physical_device.physical_device, &selected_properties);
+	context.dynamic_rendering = context.dynamic_rendering &&
+		VK_API_VERSION_MAJOR(selected_properties.apiVersion) >= 1 &&
+		VK_API_VERSION_MINOR(selected_properties.apiVersion) >= 3;
 
 	vk_depth_buffer_format = selectDepthFormat(vkb_physical_device.physical_device);
 	if (vk_depth_buffer_format == VK_FORMAT_UNDEFINED) {
@@ -790,7 +803,7 @@ void submitAndPresent() {
 	    result == VK_SUBOPTIMAL_KHR ||
 	    vk_swapchain_resize_require) {
 		rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height);
-	} else {
+	} else if (result != VK_SUCCESS) {
 		std::cerr << "Failed to present Vulkan swapchain image\n";
 	}
 }

@@ -13,6 +13,7 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <imgui.h>
+#include <GLFW/glfw3.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -347,6 +348,33 @@ static MeshData buildFloor(float size, int divisions, float zPos) {
     return md;
 }
 
+static MeshData buildBox() {
+    MeshData mesh;
+    struct Face { Vec3 normal; Vec3 corners[4]; };
+    const Face faces[] = {
+        {{ 1, 0, 0}, {{ .5f,-.5f,-.5f}, { .5f, .5f,-.5f}, { .5f, .5f, .5f}, { .5f,-.5f, .5f}}},
+        {{-1, 0, 0}, {{-.5f, .5f,-.5f}, {-.5f,-.5f,-.5f}, {-.5f,-.5f, .5f}, {-.5f, .5f, .5f}}},
+        {{ 0, 1, 0}, {{ .5f, .5f,-.5f}, {-.5f, .5f,-.5f}, {-.5f, .5f, .5f}, { .5f, .5f, .5f}}},
+        {{ 0,-1, 0}, {{-.5f,-.5f,-.5f}, { .5f,-.5f,-.5f}, { .5f,-.5f, .5f}, {-.5f,-.5f, .5f}}},
+        {{ 0, 0, 1}, {{-.5f,-.5f, .5f}, { .5f,-.5f, .5f}, { .5f, .5f, .5f}, {-.5f, .5f, .5f}}},
+        {{ 0, 0,-1}, {{-.5f, .5f,-.5f}, { .5f, .5f,-.5f}, { .5f,-.5f,-.5f}, {-.5f,-.5f,-.5f}}},
+    };
+    const float uv[4][2] = {{0,0},{1,0},{1,1},{0,1}};
+    for (const auto& face : faces) {
+        uint32_t first = (uint32_t)mesh.vertices.size();
+        for (int i=0; i<4; ++i) {
+            Vertex v{};
+            v.pos[0]=face.corners[i].x; v.pos[1]=face.corners[i].y; v.pos[2]=face.corners[i].z;
+            v.normal[0]=face.normal.x; v.normal[1]=face.normal.y; v.normal[2]=face.normal.z;
+            v.color[0]=v.color[1]=v.color[2]=1.f;
+            v.uv[0]=uv[i][0]; v.uv[1]=uv[i][1];
+            mesh.vertices.push_back(v);
+        }
+        mesh.indices.insert(mesh.indices.end(), {first,first+1,first+2,first,first+2,first+3});
+    }
+    return mesh;
+}
+
 // Процедурная сфера для визуализации источников света (маркеров лампочек)
 static MeshData buildSphere(float radius, int rings, int sectors) {
     MeshData md;
@@ -483,30 +511,42 @@ struct SpotLightItem {
 
 // Камера
 static int   g_cam_mode      = 0; // 0: Орбитальная, 1: Ручная
-static float g_cam_dist      = 5.5f;
+static float g_cam_dist      = 7.0f;
 static float g_cam_azimuth   = 0.45f;
 static float g_cam_elevation = 0.40f;
 static Vec3  g_cam_target    = { 0.f, 0.f, 0.f };
-static Vec3  g_cam_pos       = { 0.f, -5.f, 2.5f };
+static Vec3  g_cam_pos       = { 0.f, -4.f, 0.35f };
 static float g_cam_fov_deg   = 45.f;
 static int   g_use_perspective = 1;
 static float g_ortho_size    = 3.0f;
+static float g_walk_yaw = 0.0f;
+static float g_walk_pitch = 0.08f;
+static bool g_mouse_captured = false;
+static bool g_toggle_was_down = false;
+static bool g_mouse_position_valid = false;
+static bool g_panel_visible = true;
+static bool g_tab_was_down = false;
+static double g_last_mouse_x = 0.0, g_last_mouse_y = 0.0;
+static float g_capture_time = 0.0f;
+static float g_last_shot_time = -10.0f;
+static float g_muzzle_flash = 0.0f;
 
 // Направленный и фоновый свет
 static bool  g_dir_enabled   = true;
 static float g_dir_pitch     = 0.85f;
 static float g_dir_yaw       = 0.75f;
 static float g_dir_color[3]  = { 1.0f, 0.98f, 0.92f };
-static float g_dir_intensity = 0.9f;
+static float g_dir_intensity = 1.25f;
 static bool g_sun_shadow_enabled = true;
 static bool g_spot_shadow_enabled = true;
+static int g_light_demo = 0; // 0: all, 1: sun, 2: first spotlight
 static float g_shadow_area = 5.0f;
 static float g_shadow_bias = 1.25f;
 static float g_shadow_slope_bias = 1.75f;
 static Mat4 g_shadow_matrices[2] = { Mat4::identity(), Mat4::identity() };
 
 static float g_ambient_color[3] = { 0.15f, 0.18f, 0.22f };
-static float g_ambient_intensity = 0.5f;
+static float g_ambient_intensity = 0.65f;
 
 // Динамические списки источников света
 static std::vector<PointLightItem> g_point_lights;
@@ -518,7 +558,7 @@ static float g_torus_specular[3] = { 1.0f, 1.0f, 1.0f };
 static float g_torus_shininess   = 48.0f;
 
 static bool  g_floor_enabled     = true;
-static float g_floor_albedo[3]   = { 0.35f, 0.38f, 0.42f };
+static float g_floor_albedo[3]   = { 0.65f, 0.68f, 0.72f };
 static float g_floor_specular[3] = { 0.35f, 0.35f, 0.35f };
 static float g_floor_shininess   = 16.0f;
 
@@ -529,8 +569,8 @@ static float g_model_scale[3] = { 1.f, 1.f, 1.f };
 static bool  g_model_spin     = true;
 
 // Настройки визуализации источников
-static bool  g_show_gizmos    = true;
-static bool  g_show_cones     = true;
+static bool  g_show_gizmos    = false;
+static bool  g_show_cones     = false;
 
 static double g_prev_time     = -1.0;
 static float  g_total_time    = 0.0f;
@@ -550,6 +590,7 @@ struct GpuMesh {
 static GpuMesh g_mesh_torus;
 static GpuMesh g_mesh_floor;
 static GpuMesh g_mesh_sphere;
+static GpuMesh g_mesh_box;
 
 // Динамический вершинный буфер для отрисовки линий конусов прожекторов
 static VkBuffer      g_line_vb     = VK_NULL_HANDLE;
@@ -573,7 +614,7 @@ static void*         g_spot_ssbo_mapped = nullptr;
 static const uint32_t MAX_SPOT_LIGHTS = 64;
 
 // Пул слотов для UBO моделей (Set 1)
-static const uint32_t MAX_MODEL_SLOTS = 32;
+static const uint32_t MAX_MODEL_SLOTS = 96;
 static VkBuffer g_model_ubo_buffer = VK_NULL_HANDLE;
 static VmaAllocation g_model_ubo_alloc = VK_NULL_HANDLE;
 static void* g_model_ubo_mapped = nullptr;
@@ -581,15 +622,45 @@ static VkDeviceSize g_model_ubo_stride = 0;
 static VkDescriptorSet g_model_desc_set = VK_NULL_HANDLE;
 
 struct GpuTexture { VkImage image = VK_NULL_HANDLE; VmaAllocation allocation = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
-static constexpr size_t ALBEDO_TEXTURE_COUNT = 6;
+static constexpr size_t ALBEDO_TEXTURE_COUNT = 9;
 static constexpr size_t TOTAL_TEXTURE_COUNT = ALBEDO_TEXTURE_COUNT + 2; // + specular + emissive
 static std::array<GpuTexture, TOTAL_TEXTURE_COUNT> g_textures{};
 static VkSampler g_texture_sampler = VK_NULL_HANDLE;
 static VkDescriptorSetLayout g_material_desc_layout = VK_NULL_HANDLE;
 static VkDescriptorSet g_material_desc_sets[ALBEDO_TEXTURE_COUNT]{};
-static int g_torus_texture = 0, g_floor_texture = 2;
+static int g_torus_texture = 6, g_floor_texture = 8;
 static bool g_texture_effect = true;
 static float g_texture_effect_speed = 1.0f;
+
+struct GalleryObject {
+    Vec3 position;
+    Vec3 size;
+    int texture;
+    float tint[3];
+    bool sphere = false;
+};
+
+// Small exhibition room: strong silhouettes make both shadow maps easy to demonstrate.
+static const GalleryObject g_gallery[] = {
+    {{ 0.0f, 0.0f,-0.98f}, {2.85f,2.85f,0.64f}, 6, {0.63f,0.67f,0.73f}},
+    {{ 0.0f, 0.0f,-0.60f}, {3.15f,3.15f,0.12f}, 6, {0.90f,0.91f,0.94f}},
+    {{ 0.0f, 4.25f, 0.15f}, {9.0f,0.30f,2.90f}, 7, {0.67f,0.76f,0.83f}},
+    {{-4.45f, 0.10f,0.00f}, {0.30f,8.3f,2.60f}, 7, {0.64f,0.73f,0.80f}},
+    {{ 4.45f, 0.10f,0.00f}, {0.30f,8.3f,2.60f}, 7, {0.64f,0.73f,0.80f}},
+    {{-3.65f, 3.75f,0.25f}, {0.52f,0.52f,3.10f}, 6, {0.82f,0.85f,0.88f}},
+    {{ 3.65f, 3.75f,0.25f}, {0.52f,0.52f,3.10f}, 6, {0.82f,0.85f,0.88f}},
+    {{-3.65f,-3.65f,-0.42f},{0.52f,0.52f,1.76f}, 6, {0.82f,0.85f,0.88f}},
+    {{ 3.65f,-3.65f,-0.42f},{0.52f,0.52f,1.76f}, 6, {0.82f,0.85f,0.88f}},
+    {{-2.85f, 0.70f,-0.90f},{1.15f,1.15f,0.80f}, 7, {0.66f,0.78f,0.85f}},
+    {{ 2.85f, 0.70f,-0.90f},{1.15f,1.15f,0.80f}, 7, {0.85f,0.69f,0.70f}},
+    {{-2.85f, 0.70f, 0.02f},{4.0f,4.0f,4.0f}, 6, {0.45f,0.77f,0.90f}, true},
+    {{ 2.85f, 0.70f, 0.02f},{4.0f,4.0f,4.0f}, 6, {0.92f,0.59f,0.51f}, true},
+};
+
+struct Projectile { Vec3 position; Vec3 velocity; float age = 0.0f; };
+struct Impact { Vec3 position; float age = 0.0f; };
+static std::vector<Projectile> g_projectiles;
+static std::vector<Impact> g_impacts;
 
 // Макеты дескрипторов и пайплайны
 static VkDescriptorSetLayout g_scene_desc_layout = VK_NULL_HANDLE;
@@ -603,6 +674,8 @@ static VkPipeline            g_line_pipeline     = VK_NULL_HANDLE;
 static VkPipelineLayout      g_shadow_pipe_layout = VK_NULL_HANDLE;
 static VkPipeline            g_shadow_pipeline = VK_NULL_HANDLE;
 static VkSampler             g_shadow_sampler = VK_NULL_HANDLE;
+static VkRenderPass          g_shadow_render_pass = VK_NULL_HANDLE;
+static VkFramebuffer         g_shadow_framebuffers[2]{};
 static constexpr uint32_t SHADOW_SIZE = 2048;
 static constexpr VkFormat SHADOW_FORMAT = VK_FORMAT_D32_SFLOAT;
 static GpuTexture g_shadow_maps[2]{};
@@ -868,15 +941,66 @@ static bool createShadowResources() {
     sampler.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     sampler.compareEnable = VK_TRUE;
     sampler.compareOp = VK_COMPARE_OP_LESS;
-    return vkCreateSampler(ctx.device, &sampler, nullptr, &g_shadow_sampler) == VK_SUCCESS;
+    if (vkCreateSampler(ctx.device, &sampler, nullptr, &g_shadow_sampler) != VK_SUCCESS) return false;
+    if (ctx.dynamic_rendering) return true;
+
+    // Vulkan 1.2 fallback for GPUs without VK_KHR_dynamic_rendering.
+    VkAttachmentDescription attachment{};
+    attachment.format = SHADOW_FORMAT;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    VkAttachmentReference depthRef{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.pDepthStencilAttachment = &depthRef;
+    VkSubpassDependency dependencies[2]{};
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkRenderPassCreateInfo renderPass{};
+    renderPass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPass.attachmentCount = 1;
+    renderPass.pAttachments = &attachment;
+    renderPass.subpassCount = 1;
+    renderPass.pSubpasses = &subpass;
+    renderPass.dependencyCount = 2;
+    renderPass.pDependencies = dependencies;
+    if (vkCreateRenderPass(ctx.device, &renderPass, nullptr, &g_shadow_render_pass) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < 2; ++i) {
+        VkFramebufferCreateInfo framebuffer{};
+        framebuffer.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        framebuffer.renderPass = g_shadow_render_pass;
+        framebuffer.attachmentCount = 1;
+        framebuffer.pAttachments = &g_shadow_maps[i].view;
+        framebuffer.width = framebuffer.height = SHADOW_SIZE;
+        framebuffer.layers = 1;
+        if (vkCreateFramebuffer(ctx.device, &framebuffer, nullptr, &g_shadow_framebuffers[i]) != VK_SUCCESS) return false;
+    }
+    return true;
 }
 
 // ===========================================================================
 // Инициализация приложения и Vulkan ресурсов
 // ===========================================================================
 
-bool initialize() {
+bool initialize(bool startWalk, int demoMode) {
     auto& ctx = graphics::internal::context;
+    g_cam_mode = startWalk ? 2 : 0;
+    g_light_demo = std::clamp(demoMode, 0, 2);
 
     // 1. Создаем начальные источники света в сцене
     g_point_lights.clear();
@@ -914,7 +1038,9 @@ bool initialize() {
     }
 
     // Текстуры загружаются из файлов рядом с приложением.
-    const char* texturePaths[] = { "assets/marble.bmp", "assets/circuit.bmp", "assets/checker.bmp", "begemot.bmp", "donat.bmp", "grass.bmp", "assets/specular.bmp", "assets/emissive.bmp" };
+    const char* texturePaths[] = { "assets/marble.bmp", "assets/circuit.bmp", "assets/checker.bmp", "begemot.bmp", "donat.bmp", "grass.bmp",
+                                   "assets/gallery_stone.bmp", "assets/gallery_wall.bmp", "assets/gallery_floor.bmp",
+                                   "assets/specular.bmp", "assets/emissive.bmp" };
     for (size_t i=0;i<g_textures.size();++i) if (!createTexture(texturePaths[i],g_textures[i])) return false;
     VkSamplerCreateInfo samplerInfo{}; samplerInfo.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     samplerInfo.magFilter=VK_FILTER_LINEAR; samplerInfo.minFilter=VK_FILTER_LINEAR;
@@ -932,6 +1058,9 @@ bool initialize() {
     }
     if (!createGpuMesh(buildSphere(0.12f, 16, 16), g_mesh_sphere)) {
         std::cerr << "Failed to create Sphere mesh\n"; return false;
+    }
+    if (!createGpuMesh(buildBox(), g_mesh_box)) {
+        std::cerr << "Failed to create gallery box mesh\n"; return false;
     }
 
     // 3. Динамический буфер линий для конусов прожекторов
@@ -1130,7 +1259,7 @@ bool initialize() {
         for (size_t i=0;i<ALBEDO_TEXTURE_COUNT;++i) matLayouts[i]=g_material_desc_layout;
         VkDescriptorSetAllocateInfo matAi{}; matAi.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO; matAi.descriptorPool=g_desc_pool; matAi.descriptorSetCount=(uint32_t)ALBEDO_TEXTURE_COUNT; matAi.pSetLayouts=matLayouts;
         if (vkAllocateDescriptorSets(ctx.device,&matAi,g_material_desc_sets)!=VK_SUCCESS) return false;
-        for (size_t m=0;m<ALBEDO_TEXTURE_COUNT;++m) { VkDescriptorImageInfo ii[3]={{g_texture_sampler,g_textures[m].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},{g_texture_sampler,g_textures[6].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},{g_texture_sampler,g_textures[7].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}}; VkWriteDescriptorSet imageWrites[3]{};
+        for (size_t m=0;m<ALBEDO_TEXTURE_COUNT;++m) { VkDescriptorImageInfo ii[3]={{g_texture_sampler,g_textures[m].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},{g_texture_sampler,g_textures[ALBEDO_TEXTURE_COUNT].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},{g_texture_sampler,g_textures[ALBEDO_TEXTURE_COUNT+1].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}}; VkWriteDescriptorSet imageWrites[3]{};
             for (int b=0;b<3;++b) { imageWrites[b].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; imageWrites[b].dstSet=g_material_desc_sets[m]; imageWrites[b].dstBinding=b; imageWrites[b].descriptorCount=1; imageWrites[b].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; imageWrites[b].pImageInfo=&ii[b]; }
             vkUpdateDescriptorSets(ctx.device,3,imageWrites,0,nullptr); }
     }
@@ -1293,7 +1422,7 @@ bool initialize() {
         rendering.depthAttachmentFormat = SHADOW_FORMAT;
         VkGraphicsPipelineCreateInfo pipeline{};
         pipeline.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-        pipeline.pNext = &rendering;
+        pipeline.pNext = ctx.dynamic_rendering ? &rendering : nullptr;
         pipeline.stageCount = 1;
         pipeline.pStages = &stage;
         pipeline.pVertexInputState = &input;
@@ -1305,6 +1434,7 @@ bool initialize() {
         pipeline.pColorBlendState = &blend;
         pipeline.pDynamicState = &dynamic;
         pipeline.layout = g_shadow_pipe_layout;
+        pipeline.renderPass = g_shadow_render_pass;
         VkResult result = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &g_shadow_pipeline);
         vkDestroyShaderModule(ctx.device, vertex, nullptr);
         if (result != VK_SUCCESS) { std::cerr << "Shadow pipeline creation failed: " << result << "\n"; return false; }
@@ -1334,6 +1464,9 @@ void shutdown() {
     if (g_model_ubo_buffer) vmaDestroyBuffer(ctx.allocator,g_model_ubo_buffer,g_model_ubo_alloc);
     if (g_texture_sampler) vkDestroySampler(ctx.device,g_texture_sampler,nullptr);
     if (g_shadow_sampler) vkDestroySampler(ctx.device, g_shadow_sampler, nullptr);
+    for (auto framebuffer : g_shadow_framebuffers)
+        if (framebuffer) vkDestroyFramebuffer(ctx.device, framebuffer, nullptr);
+    if (g_shadow_render_pass) vkDestroyRenderPass(ctx.device, g_shadow_render_pass, nullptr);
     for (auto& map : g_shadow_maps) {
         if (map.view) vkDestroyImageView(ctx.device, map.view, nullptr);
         if (map.image) vmaDestroyImage(ctx.allocator, map.image, map.allocation);
@@ -1347,6 +1480,7 @@ void shutdown() {
     if (g_line_vb          ) vmaDestroyBuffer(ctx.allocator, g_line_vb,           g_line_alloc);
 
     destroyGpuMesh(g_mesh_sphere);
+    destroyGpuMesh(g_mesh_box);
     destroyGpuMesh(g_mesh_floor);
     destroyGpuMesh(g_mesh_torus);
 }
@@ -1355,31 +1489,148 @@ void shutdown() {
 // Обновление состояния (ImGUI, расчет анимаций, обновление буферов)
 // ===========================================================================
 
-void update(double time) {
+static Vec3 walkForward() {
+    return {std::cos(g_walk_pitch) * std::sin(g_walk_yaw),
+            std::cos(g_walk_pitch) * std::cos(g_walk_yaw),
+            std::sin(g_walk_pitch)};
+}
+
+static Vec3 walkRight() {
+    return {std::cos(g_walk_yaw), -std::sin(g_walk_yaw), 0.f};
+}
+
+static bool projectileHitsScene(const Vec3& point) {
+    if (point.z <= -1.3f && std::abs(point.x) <= 6.f && std::abs(point.y) <= 6.f) return true;
+    Vec3 torusPoint = point - Vec3{g_model_pos[0], g_model_pos[1], g_model_pos[2]};
+    float ringRadius = std::sqrt(torusPoint.x * torusPoint.x + torusPoint.y * torusPoint.y);
+    float tubeDistance = std::sqrt((ringRadius - 1.f) * (ringRadius - 1.f) + torusPoint.z * torusPoint.z);
+    if (tubeDistance < 0.38f) return true;
+    for (const auto& object : g_gallery) {
+        Vec3 delta = point - object.position;
+        if (object.sphere) {
+            if (vec3_length(delta) < object.size.x * 0.12f) return true;
+        } else if (std::abs(delta.x) < object.size.x * 0.5f &&
+                   std::abs(delta.y) < object.size.y * 0.5f &&
+                   std::abs(delta.z) < object.size.z * 0.5f) return true;
+    }
+    return false;
+}
+
+static void updateProjectiles(float dt) {
+    g_muzzle_flash = std::max(0.f, g_muzzle_flash - dt);
+    for (auto& impact : g_impacts) impact.age += dt;
+    g_impacts.erase(std::remove_if(g_impacts.begin(), g_impacts.end(),
+        [](const Impact& impact) { return impact.age > 0.28f; }), g_impacts.end());
+    for (size_t i = 0; i < g_projectiles.size();) {
+        Projectile& projectile = g_projectiles[i];
+        projectile.age += dt;
+        bool hit = false;
+        for (int step = 0; step < 4 && !hit; ++step) {
+            projectile.position = projectile.position + projectile.velocity * (std::min(dt, 0.05f) * 0.25f);
+            hit = projectileHitsScene(projectile.position);
+        }
+        if (hit && g_impacts.size() < 24) g_impacts.push_back({projectile.position, 0.f});
+        if (hit || projectile.age > 1.6f) g_projectiles.erase(g_projectiles.begin() + i);
+        else ++i;
+    }
+}
+
+static void setMouseCapture(GLFWwindow* window, bool capture) {
+    if (g_mouse_captured == capture) return;
+    g_mouse_captured = capture;
+    if (capture) g_capture_time = g_total_time;
+    g_mouse_position_valid = false;
+    glfwSetInputMode(window, GLFW_CURSOR, capture ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+}
+
+static void updateWalkInput(GLFWwindow* window, float dt) {
+    bool toggleDown = glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS;
+    if (g_cam_mode != 2) {
+        setMouseCapture(window, false);
+        g_toggle_was_down = toggleDown;
+        return;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    if ((toggleDown && !g_toggle_was_down && !io.WantCaptureKeyboard) ||
+        (!g_mouse_captured && glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS && !io.WantCaptureMouse))
+        setMouseCapture(window, !g_mouse_captured);
+    g_toggle_was_down = toggleDown;
+    if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) setMouseCapture(window, false);
+
+    if (!g_mouse_captured) return;
+    double mouseX, mouseY;
+    glfwGetCursorPos(window, &mouseX, &mouseY);
+    if (g_mouse_position_valid) {
+        g_walk_yaw += (float)(mouseX - g_last_mouse_x) * 0.0024f;
+        g_walk_pitch = std::clamp(g_walk_pitch - (float)(mouseY - g_last_mouse_y) * 0.0024f, -1.25f, 1.25f);
+    }
+    g_last_mouse_x = mouseX;
+    g_last_mouse_y = mouseY;
+    g_mouse_position_valid = true;
+
+    float speed = (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ? 5.0f : 2.5f) * std::min(dt, 0.05f);
+    Vec3 forward{std::sin(g_walk_yaw), std::cos(g_walk_yaw), 0.f};
+    Vec3 right{std::cos(g_walk_yaw), -std::sin(g_walk_yaw), 0.f};
+    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) g_cam_pos = g_cam_pos + forward * speed;
+    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) g_cam_pos = g_cam_pos - forward * speed;
+    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) g_cam_pos = g_cam_pos + right * speed;
+    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) g_cam_pos = g_cam_pos - right * speed;
+    g_cam_pos.x = std::clamp(g_cam_pos.x, -4.0f, 4.0f);
+    g_cam_pos.y = std::clamp(g_cam_pos.y, -5.3f, 3.8f);
+    g_cam_pos.z = 0.35f;
+}
+
+void update(double time, GLFWwindow* window) {
     if (g_prev_time < 0.0) g_prev_time = time;
     float dt = (float)(time - g_prev_time);
     g_prev_time = time;
     g_total_time += dt;
 
+    updateWalkInput(window, dt);
+    updateProjectiles(dt);
+    if (g_cam_mode == 2 && g_mouse_captured &&
+        glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS &&
+        g_total_time - g_capture_time > 0.15f && g_total_time - g_last_shot_time > 0.11f) {
+        Vec3 forward = walkForward();
+        Vec3 muzzle = g_cam_pos + forward * 0.98f + walkRight() * 0.34f + Vec3{0.f, 0.f, -0.20f};
+        Vec3 target = g_cam_pos + forward * 20.f;
+        Vec3 velocity = vec3_normalize(target - muzzle) * 18.f;
+        if (g_projectiles.size() >= 24) g_projectiles.erase(g_projectiles.begin());
+        g_projectiles.push_back({muzzle, velocity, 0.f});
+        g_last_shot_time = g_total_time;
+        g_muzzle_flash = 0.08f;
+    }
+    bool tabDown = glfwGetKey(window, GLFW_KEY_TAB) == GLFW_PRESS;
+    if (tabDown && !g_tab_was_down) g_panel_visible = !g_panel_visible;
+    g_tab_was_down = tabDown;
+
     // ---- Графический интерфейс ImGUI ----
+    if (g_panel_visible && !g_mouse_captured) {
     ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(440, 680), ImGuiCond_FirstUseEver);
     ImGui::Begin("Лабораторная №4: Карты теней (Вариант 7)");
+    ImGui::TextDisabled("Tab — скрыть панель для показа сцены");
 
     // 1. Управление камерой
     if (ImGui::CollapsingHeader("Камера (Camera)", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::RadioButton("Орбитальная (Orbit)", &g_cam_mode, 0);
         ImGui::SameLine();
         ImGui::RadioButton("Ручная (Manual)",     &g_cam_mode, 1);
+        ImGui::SameLine();
+        ImGui::RadioButton("Ходьба", &g_cam_mode, 2);
 
         if (g_cam_mode == 0) {
             ImGui::SliderFloat("Дистанция##cam", &g_cam_dist, 1.5f, 15.0f);
             ImGui::SliderFloat("Азимут (Yaw)##cam", &g_cam_azimuth, -(float)M_PI, (float)M_PI);
             ImGui::SliderFloat("Угол (Pitch)##cam", &g_cam_elevation, -1.45f, 1.45f);
             ImGui::SliderFloat3("Цель (Target)##cam", &g_cam_target.x, -5.f, 5.f);
-        } else {
+        } else if (g_cam_mode == 1) {
             ImGui::SliderFloat3("Позиция##cam", &g_cam_pos.x, -10.f, 10.f);
             ImGui::SliderFloat3("Цель (Target)##cam", &g_cam_target.x, -5.f, 5.f);
+        } else {
+            ImGui::TextWrapped("ПКМ или F — осмотреться; WASD — идти; Shift — быстрее; ЛКМ — стрелять; Esc — вернуть курсор.");
+            if (ImGui::Button(g_mouse_captured ? "Освободить мышь (Esc)" : "Начать обзор (F)"))
+                setMouseCapture(window, !g_mouse_captured);
         }
 
         ImGui::Separator();
@@ -1394,11 +1645,13 @@ void update(double time) {
         }
 
         if (ImGui::Button("Сбросить камеру")) {
-            g_cam_dist = 5.5f;
+            g_cam_dist = 7.0f;
             g_cam_azimuth = 0.45f;
             g_cam_elevation = 0.40f;
             g_cam_target = { 0.f, 0.f, 0.f };
-            g_cam_pos = { 0.f, -5.f, 2.5f };
+            g_cam_pos = { 0.f, -4.f, 0.35f };
+            g_walk_yaw = 0.0f;
+            g_walk_pitch = 0.08f;
             g_cam_fov_deg = 45.f;
             g_use_perspective = 1;
         }
@@ -1420,6 +1673,13 @@ void update(double time) {
     }
 
     if (ImGui::CollapsingHeader("Тени", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Text("Рендер: %s", graphics::internal::context.dynamic_rendering
+            ? "Dynamic Rendering (Vulkan 1.3)" : "RenderPass (Vulkan 1.2)");
+        ImGui::RadioButton("Все", &g_light_demo, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("Солнце", &g_light_demo, 1);
+        ImGui::SameLine();
+        ImGui::RadioButton("Прожектор", &g_light_demo, 2);
         ImGui::Checkbox("Тень от солнца", &g_sun_shadow_enabled);
         ImGui::Checkbox("Тень от первого прожектора", &g_spot_shadow_enabled);
         ImGui::SliderFloat("Половина области солнца", &g_shadow_area, 2.0f, 12.0f, "%.1f");
@@ -1533,7 +1793,7 @@ void update(double time) {
     // 5. Материалы Блинн-Фонга (Тор и Пол)
     if (ImGui::CollapsingHeader("Материалы (Блинн-Фонг)", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1.0f), "Материал Тора:");
-        const char* textureNames[] = { "Мрамор", "Неоновые линии", "Шахматная плитка", "Begemot", "Donat", "Grass" };
+        const char* textureNames[] = { "Мрамор", "Неоновые линии", "Шахматная плитка", "Begemot", "Donat", "Grass", "Камень", "Стена", "Плиты" };
         ImGui::Combo("Текстура тора", &g_torus_texture, textureNames, (int)ALBEDO_TEXTURE_COUNT);
         ImGui::Checkbox("Анимированное сэмплирование", &g_texture_effect);
         ImGui::SliderFloat("Скорость текстурного эффекта", &g_texture_effect_speed, 0.0f, 4.0f);
@@ -1569,6 +1829,21 @@ void update(double time) {
     ImGui::Separator();
     ImGui::TextDisabled("Vulkan Blinn-Phong Renderer | 60 FPS");
     ImGui::End();
+    }
+
+    if (g_cam_mode == 2) {
+        ImDrawList* hud = ImGui::GetForegroundDrawList();
+        ImVec2 screen = ImGui::GetIO().DisplaySize;
+        ImVec2 center{screen.x * 0.5f, screen.y * 0.5f};
+        ImU32 color = g_muzzle_flash > 0.f ? IM_COL32(255, 215, 110, 255) : IM_COL32(235, 245, 255, 230);
+        hud->AddCircleFilled(center, 2.0f, color);
+        hud->AddLine({center.x - 12, center.y}, {center.x - 5, center.y}, color, 2.0f);
+        hud->AddLine({center.x + 5, center.y}, {center.x + 12, center.y}, color, 2.0f);
+        hud->AddLine({center.x, center.y - 12}, {center.x, center.y - 5}, color, 2.0f);
+        hud->AddLine({center.x, center.y + 5}, {center.x, center.y + 12}, color, 2.0f);
+        hud->AddRectFilled({screen.x - 255, screen.y - 54}, {screen.x - 15, screen.y - 14}, IM_COL32(17, 26, 38, 190), 6.0f);
+        hud->AddText({screen.x - 238, screen.y - 43}, IM_COL32(230, 245, 255, 255), "Патроны: бесконечно");
+    }
 
     // ---- Обновление параметров и анимаций ----
     // Орбитальная анимация точечных источников
@@ -1605,9 +1880,19 @@ void update(double time) {
         eyePos = g_cam_pos;
     }
 
+    Vec3 viewTarget = g_cam_target;
+    if (g_cam_mode == 2) {
+        eyePos = g_cam_pos;
+        viewTarget = eyePos + Vec3{
+            std::cos(g_walk_pitch) * std::sin(g_walk_yaw),
+            std::cos(g_walk_pitch) * std::cos(g_walk_yaw),
+            std::sin(g_walk_pitch)
+        };
+    }
+
     auto& ctx = graphics::internal::context;
     float aspect = (float)ctx.swapchain_extent.width / (float)ctx.swapchain_extent.height;
-    Mat4 view = mat4_look_at(eyePos, g_cam_target, { 0.f, 0.f, 1.f });
+    Mat4 view = mat4_look_at(eyePos, viewTarget, { 0.f, 0.f, 1.f });
     Mat4 proj;
     if (g_use_perspective == 1) {
         proj = mat4_perspective(g_cam_fov_deg * (float)M_PI / 180.f, aspect, 0.1f, 100.f);
@@ -1651,12 +1936,12 @@ void update(double time) {
     sceneUbo.ambientLight[0] = g_ambient_color[0];
     sceneUbo.ambientLight[1] = g_ambient_color[1];
     sceneUbo.ambientLight[2] = g_ambient_color[2];
-    sceneUbo.ambientLight[3] = g_ambient_intensity;
+    sceneUbo.ambientLight[3] = g_ambient_intensity * (g_light_demo == 0 ? 1.0f : 0.28f);
 
     sceneUbo.dirLight.direction[0] = dirVector.x;
     sceneUbo.dirLight.direction[1] = dirVector.y;
     sceneUbo.dirLight.direction[2] = dirVector.z;
-    sceneUbo.dirLight.direction[3] = g_dir_enabled ? 1.0f : 0.0f;
+    sceneUbo.dirLight.direction[3] = g_dir_enabled && g_light_demo != 2 ? 1.0f : 0.0f;
 
     sceneUbo.dirLight.color[0] = g_dir_color[0];
     sceneUbo.dirLight.color[1] = g_dir_color[1];
@@ -1667,8 +1952,8 @@ void update(double time) {
     sceneUbo.shadowOptions[0] = g_sun_shadow_enabled ? 1.0f : 0.0f;
     sceneUbo.shadowOptions[1] = g_spot_shadow_enabled && !g_spot_lights.empty() ? 1.0f : 0.0f;
 
-    sceneUbo.numPointLights = (int32_t)std::min<size_t>(g_point_lights.size(), MAX_POINT_LIGHTS);
-    sceneUbo.numSpotLights  = (int32_t)std::min<size_t>(g_spot_lights.size(), MAX_SPOT_LIGHTS);
+    sceneUbo.numPointLights = g_light_demo == 0 ? (int32_t)std::min<size_t>(g_point_lights.size(), MAX_POINT_LIGHTS) : 0;
+    sceneUbo.numSpotLights  = g_light_demo == 1 ? 0 : (int32_t)std::min<size_t>(g_spot_lights.size(), MAX_SPOT_LIGHTS);
     memcpy(g_scene_ubo_mapped, &sceneUbo, sizeof(GpuSceneUBO));
 
     // Заполнение Storage-буфера точечных источников (SSBO)
@@ -1739,9 +2024,16 @@ static Mat4 torusModelMatrix() {
                  mat4_scale(g_model_scale[0], g_model_scale[1], g_model_scale[2])))));
 }
 
+static Mat4 galleryModel(const GalleryObject& object) {
+    return mat4_mul(mat4_translate(object.position.x, object.position.y, object.position.z),
+                    mat4_scale(object.size.x, object.size.y, object.size.z));
+}
+
 static void renderShadowMap(VkCommandBuffer cmd, uint32_t index) {
+    auto& ctx = graphics::internal::context;
     GpuTexture& map = g_shadow_maps[index];
     VkImageMemoryBarrier barrier{};
+    if (ctx.dynamic_rendering) {
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.oldLayout = g_shadow_initialized[index] ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -1767,6 +2059,18 @@ static void renderShadowMap(VkCommandBuffer cmd, uint32_t index) {
     rendering.layerCount = 1;
     rendering.pDepthAttachment = &depth;
     vkCmdBeginRendering(cmd, &rendering);
+    } else {
+        VkClearValue clear{};
+        clear.depthStencil = {1.0f, 0};
+        VkRenderPassBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        begin.renderPass = g_shadow_render_pass;
+        begin.framebuffer = g_shadow_framebuffers[index];
+        begin.renderArea = {{0, 0}, {SHADOW_SIZE, SHADOW_SIZE}};
+        begin.clearValueCount = 1;
+        begin.pClearValues = &clear;
+        vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    }
     VkViewport viewport{0.f, 0.f, (float)SHADOW_SIZE, (float)SHADOW_SIZE, 0.f, 1.f};
     VkRect2D scissor{{0, 0}, {SHADOW_SIZE, SHADOW_SIZE}};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -1786,7 +2090,16 @@ static void renderShadowMap(VkCommandBuffer cmd, uint32_t index) {
         vkCmdBindIndexBuffer(cmd, g_mesh_floor.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, g_mesh_floor.indexCount, 1, 0, 0, 0);
     }
-    vkCmdEndRendering(cmd);
+    for (const auto& object : g_gallery) {
+        push.model = galleryModel(object);
+        vkCmdPushConstants(cmd, g_shadow_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+        const GpuMesh& mesh = object.sphere ? g_mesh_sphere : g_mesh_box;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer, &offset);
+        vkCmdBindIndexBuffer(cmd, mesh.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
+    }
+    if (ctx.dynamic_rendering) {
+        vkCmdEndRendering(cmd);
 
     barrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
@@ -1796,6 +2109,9 @@ static void renderShadowMap(VkCommandBuffer cmd, uint32_t index) {
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, nullptr, 0, nullptr, 1, &barrier);
     g_shadow_initialized[index] = true;
+    } else {
+        vkCmdEndRenderPass(cmd);
+    }
 }
 
 void render(const graphics::internal::FrameData& fd) {
@@ -1852,7 +2168,7 @@ void render(const graphics::internal::FrameData& fd) {
         torusUbo.albedo[0] = g_torus_albedo[0];
         torusUbo.albedo[1] = g_torus_albedo[1];
         torusUbo.albedo[2] = g_torus_albedo[2];
-        torusUbo.albedo[3] = 1.0f;
+        torusUbo.albedo[3] = 0.06f;
 
         torusUbo.specular[0] = g_torus_specular[0];
         torusUbo.specular[1] = g_torus_specular[1];
@@ -1883,7 +2199,7 @@ void render(const graphics::internal::FrameData& fd) {
         floorUbo.albedo[0] = g_floor_albedo[0];
         floorUbo.albedo[1] = g_floor_albedo[1];
         floorUbo.albedo[2] = g_floor_albedo[2];
-        floorUbo.albedo[3] = 1.0f;
+        floorUbo.albedo[3] = 0.0f;
 
         floorUbo.specular[0] = g_floor_specular[0];
         floorUbo.specular[1] = g_floor_specular[1];
@@ -1902,6 +2218,85 @@ void render(const graphics::internal::FrameData& fd) {
         vkCmdBindVertexBuffers(cmd, 0, 1, &g_mesh_floor.vertexBuffer, &offset);
         vkCmdBindIndexBuffer(cmd, g_mesh_floor.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, g_mesh_floor.indexCount, 1, 0, 0, 0);
+    }
+
+    // Exhibition architecture and two side sculptures, lit by the same scene lights.
+    for (const auto& object : g_gallery) {
+        if (currentSlot >= MAX_MODEL_SLOTS) break;
+        GpuModelUBO objectUbo{};
+        objectUbo.model = galleryModel(object);
+        objectUbo.normalMatrix = mat4_normal_matrix(objectUbo.model);
+        objectUbo.albedo[0] = object.tint[0];
+        objectUbo.albedo[1] = object.tint[1];
+        objectUbo.albedo[2] = object.tint[2];
+        objectUbo.albedo[3] = 0.0f;
+        objectUbo.specular[0] = objectUbo.specular[1] = objectUbo.specular[2] = object.sphere ? 0.75f : 0.30f;
+        objectUbo.specular[3] = object.sphere ? 64.0f : 24.0f;
+        memcpy((char*)g_model_ubo_mapped + currentSlot*g_model_ubo_stride, &objectUbo, sizeof(objectUbo));
+        uint32_t dynamicOffset = (uint32_t)(currentSlot*g_model_ubo_stride);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 1, 1, &g_model_desc_set, 1, &dynamicOffset);
+        VkDescriptorSet material = g_material_desc_sets[object.texture];
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 2, 1, &material, 0, nullptr);
+        float effect[4] = {0.f, g_total_time, 0.f, 0.f};
+        vkCmdPushConstants(cmd, g_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(effect), effect);
+        ++currentSlot;
+        const GpuMesh& mesh = object.sphere ? g_mesh_sphere : g_mesh_box;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer, &offset);
+        vkCmdBindIndexBuffer(cmd, mesh.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
+    }
+
+    auto drawUnlit = [&](const GpuMesh& mesh, const Mat4& model, float r, float g, float b) {
+        if (currentSlot >= MAX_MODEL_SLOTS) return;
+        GpuModelUBO marker{};
+        marker.model = model;
+        marker.normalMatrix = Mat4::identity();
+        marker.emissive[0] = r;
+        marker.emissive[1] = g;
+        marker.emissive[2] = b;
+        marker.emissive[3] = 1.f;
+        memcpy((char*)g_model_ubo_mapped + currentSlot*g_model_ubo_stride, &marker, sizeof(marker));
+        uint32_t dynamicOffset = (uint32_t)(currentSlot*g_model_ubo_stride);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 1, 1, &g_model_desc_set, 1, &dynamicOffset);
+        VkDescriptorSet material = g_material_desc_sets[6];
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 2, 1, &material, 0, nullptr);
+        float effect[4] = {0.f, 0.f, 0.f, 0.f};
+        vkCmdPushConstants(cmd, g_pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(effect), effect);
+        ++currentSlot;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer, &offset);
+        vkCmdBindIndexBuffer(cmd, mesh.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
+    };
+
+    for (const auto& projectile : g_projectiles) {
+        Mat4 model = mat4_mul(mat4_translate(projectile.position.x, projectile.position.y, projectile.position.z),
+                              mat4_scale(0.9f, 0.9f, 0.9f));
+        drawUnlit(g_mesh_sphere, model, 0.30f, 0.92f, 1.0f);
+    }
+    for (const auto& impact : g_impacts) {
+        float scale = 2.0f * (1.f - impact.age / 0.28f);
+        Mat4 model = mat4_mul(mat4_translate(impact.position.x, impact.position.y, impact.position.z),
+                              mat4_scale(scale, scale, scale));
+        drawUnlit(g_mesh_sphere, model, 1.0f, 0.70f, 0.25f);
+    }
+    if (g_cam_mode == 2) {
+        Vec3 gunPosition = g_cam_pos + walkForward() * 0.75f + walkRight() * 0.34f + Vec3{0.f, 0.f, -0.23f};
+        Mat4 gunBase = mat4_mul(mat4_translate(gunPosition.x, gunPosition.y, gunPosition.z),
+                                mat4_mul(mat4_rotate_z(-g_walk_yaw),
+                                         mat4_mul(mat4_rotate_x(g_walk_pitch), mat4_scale(0.55f, 0.55f, 0.55f))));
+        auto gunPart = [&](Vec3 center, Vec3 size, float r, float g, float b) {
+            Mat4 model = mat4_mul(gunBase,
+                mat4_mul(mat4_translate(center.x, center.y, center.z), mat4_scale(size.x, size.y, size.z)));
+            drawUnlit(g_mesh_box, model, r, g, b);
+        };
+        gunPart({0.f, 0.f, 0.f}, {0.17f, 0.38f, 0.14f}, 0.12f, 0.18f, 0.24f);
+        gunPart({0.f, 0.26f, 0.02f}, {0.09f, 0.29f, 0.09f}, 0.52f, 0.62f, 0.68f);
+        gunPart({0.f, -0.16f, -0.15f}, {0.11f, 0.13f, 0.26f}, 0.09f, 0.12f, 0.16f);
+        gunPart({0.f, 0.04f, 0.09f}, {0.07f, 0.12f, 0.025f}, 0.28f, 0.95f, 1.0f);
+        if (g_muzzle_flash > 0.f) {
+            Mat4 flash = mat4_mul(gunBase, mat4_mul(mat4_translate(0.f, 0.42f, 0.02f), mat4_scale(1.7f, 1.7f, 1.7f)));
+            drawUnlit(g_mesh_sphere, flash, 1.0f, 0.85f, 0.34f);
+        }
     }
 
     // 3. Отрисовка маркеров источников света (сферы с чистым unlit цветом)

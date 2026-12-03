@@ -2,6 +2,7 @@
 #include <climits>
 
 #include <iostream>
+#include <cstring>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -23,8 +24,15 @@ GLFWwindow* glfw_window;
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
 	int status = EXIT_SUCCESS;
+	bool startWalk = false;
+	int demoMode = 0;
+	for (int i = 1; i < argc; ++i) {
+		if (std::strcmp(argv[i], "--walk") == 0) startWalk = true;
+		if (std::strcmp(argv[i], "--sun-demo") == 0) demoMode = 1;
+		if (std::strcmp(argv[i], "--spot-demo") == 0) demoMode = 2;
+	}
 
 	if (!glfwInit()) {
 		std::cerr << "Failed to initialize GLFW\n";
@@ -72,7 +80,7 @@ int main() {
 		goto err_graphics_init;
 	}
 
-	if (!application::initialize()) {
+	if (!application::initialize(startWalk, demoMode)) {
 		std::cerr << "Failed to initialize application\n";
 		status = EXIT_FAILURE;
 		goto err_application_init;
@@ -85,7 +93,7 @@ int main() {
 		ImGui_ImplGlfw_NewFrame();
 
 		ImGui::NewFrame();
-		application::update(time);
+		application::update(time, glfw_window);
 		ImGui::Render();
 
 		graphics::internal::FrameData fd = graphics::internal::prepare();

@@ -23,6 +23,7 @@ struct Context {
 	VkExtent2D swapchain_extent;
 
 	VkRenderPass render_pass;
+	bool dynamic_rendering = false;
 };
 
 struct FrameData {
